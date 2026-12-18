@@ -2675,7 +2675,7 @@ a { color: inherit; }
 
         <button type="button" class="primary-btn" id="geoBufferRun">生成缓冲区</button>
 
-        <div class="geo-empty" id="geoBufEmpty">选择中心点位并输入半径，即可生成球面等距圆缓冲区（半径范围 1 米—5000 公里）。</div>
+        <div class="geo-empty" id="geoBufEmpty">选择中心点位并输入半径，然后点击「生成缓冲区」生成球面等距圆缓冲区（半径范围 1 米—5000 公里）。</div>
 
         <div class="geo-result" id="geoBufResult" hidden>
           <p class="geo-big"><strong id="geoBufValue">0</strong><span id="geoBufUnitLabel">km</span></p>
@@ -4171,16 +4171,22 @@ window.SHIPWRECK_DATA = {"type":"FeatureCollection","name":"shipwrecks","metadat
     });
   }
 
-  // 让分析结果落在「侧栏右侧、抽屉左侧」的可见地图区域内
-  function geoFitBounds(bounds) {
+  // 让分析结果落在「地图可见区域」内：
+  // 桌面端避开左侧栏与右侧地理处理抽屉；手机端避开顶部状态条、底部收起抽屉与工具条。
+  function geoFitBounds(bounds, maxZoom) {
     var wide = window.innerWidth > 900;
     var mapW = state.map.getSize().x;
     var rightPad = (wide && isGeoDrawerOpen()) ? Math.min(512, Math.floor(mapW * 0.56)) : 56;
     var leftPad = wide ? 56 : 24;
+    var bottomPad = 100;
+    if (!wide) {
+      var peek = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--sheet-peek')) || 125;
+      bottomPad = Math.round(peek) + 66;   // 底部抽屉 + 悬浮工具条
+    }
     state.map.fitBounds(bounds, {
       paddingTopLeft: [leftPad, 78],
-      paddingBottomRight: [rightPad, 100],
-      maxZoom: 11,
+      paddingBottomRight: [rightPad, bottomPad],
+      maxZoom: maxZoom || 11,
       animate: true
     });
   }
@@ -4325,7 +4331,8 @@ window.SHIPWRECK_DATA = {"type":"FeatureCollection","name":"shipwrecks","metadat
       $('#geoBufPoint').value = id;
       setGeoPick(null);
       if (state.geo.tab !== 'buffer') setGeoTab('buffer');
-      renderBuffer();
+      // 选点只填入中心点位，不自动生成；需由用户点击「生成缓冲区」
+      onBufferInputChange('已选择中心点位，设置缓冲半径后点击「生成缓冲区」生成球面等距圆。');
       if (reopen) openGeoDrawer('buffer');
       else state.geo.pickClosedDrawer = false;
       return;
@@ -4570,88 +4577,121 @@ window.SHIPWRECK_DATA = {"type":"FeatureCollection","name":"shipwrecks","metadat
     });
   }
 
-  function renderBuffer() {
+  // 读取并校验缓冲区表单参数（纯读取，不产生任何地图图层）
+  function readBufferParams() {
     var id = $('#geoBufPoint').value;
-    var rawText = $('#geoRadius').value.trim();
+    var rawText = String($('#geoRadius').value == null ? '' : $('#geoRadius').value).trim();
     var raw = Number(rawText);
     var unit = $('#geoRadiusUnit').value;
-    state.geo.buffer.point = id || null;
-
-    state.geo.bufLayer.clearLayers();
-    state.geo.buffer.geo = null;
-    updateQuickRadiusActive();
-
-    var emptyEl = $('#geoBufEmpty');
-    var resultEl = $('#geoBufResult');
-    var exportBtn = $('#geoExportBufBtn');
-    var clearBtn = $('#geoClearBufBtn');
-    var feature = byId(id);
-    clearBtn.disabled = !(id || rawText !== '');
-
     var unitInfo = unit === 'm'
       ? { label: 'm', factor: 0.001 }
       : unit === 'nm'
         ? { label: '海里 nmi', factor: 1.852 }
         : { label: 'km', factor: 1 };
+    var km = raw * unitInfo.factor;
+    var feature = byId(id);
 
     var error = '';
     if (rawText === '') error = '请输入缓冲半径。';
     else if (!isFinite(raw) || raw <= 0) error = '缓冲半径必须大于 0。';
-    var km = raw * unitInfo.factor;
-    if (!error && (km < 0.001 || km > 5000)) error = '缓冲半径需在 1 米到 5000 公里之间。';
+    else if (km < 0.001 || km > 5000) error = '缓冲半径需在 1 米到 5000 公里之间。';
 
-    if (!feature || error) {
-      resultEl.hidden = true;
-      emptyEl.hidden = false;
-      if (error) {
-        emptyEl.classList.add('error');
-        emptyEl.textContent = error;
-      } else {
-        emptyEl.classList.remove('error');
-        emptyEl.textContent = '选择中心点位并输入半径，即可生成球面等距圆缓冲区（半径范围 1 米—5000 公里）。';
-      }
-      exportBtn.disabled = true;
-      syncGeoLayers();
+    return {
+      id: id, rawText: rawText, raw: raw, unit: unit, unitInfo: unitInfo,
+      km: km, feature: feature, error: error
+    };
+  }
+
+  function resetBufferView(text, isError) {
+    state.geo.bufLayer.clearLayers();
+    state.geo.buffer.geo = null;
+    state.geo.buffer.point = null;
+    var emptyEl = $('#geoBufEmpty');
+    var id = $('#geoBufPoint').value;
+    var rawText = String($('#geoRadius').value == null ? '' : $('#geoRadius').value).trim();
+    $('#geoBufResult').hidden = true;
+    emptyEl.hidden = false;
+    emptyEl.classList.toggle('error', !!isError);
+    emptyEl.textContent = text;
+    $('#geoExportBufBtn').disabled = true;
+    $('#geoClearBufBtn').disabled = !(id || rawText !== '');
+    syncGeoLayers();
+  }
+
+  // 修改中心点位 / 半径 / 单位 / 快捷半径时只更新表单状态，不生成缓冲区；
+  // 缓冲区必须由用户点击「生成缓冲区」按钮后才会生成。
+  function onBufferInputChange(text) {
+    updateQuickRadiusActive();
+    resetBufferView(
+      text || '参数已更新，点击「生成缓冲区」生成球面等距圆缓冲区（半径范围 1 米—5000 公里）。',
+      false
+    );
+  }
+
+  function generateBuffer() {
+    var p = readBufferParams();
+    updateQuickRadiusActive();
+
+    if (!p.feature || p.error) {
+      resetBufferView(p.error || '请先选择中心点位，再点击「生成缓冲区」。', true);
       return;
     }
 
-    emptyEl.classList.remove('error');
-    var C = { lat: feature.geometry.coordinates[1], lng: feature.geometry.coordinates[0] };
-    var ring = GeoTools.circleRing(C, km, 128);
+    state.geo.bufLayer.clearLayers();
+    state.geo.buffer.geo = null;
+
+    var C = { lat: p.feature.geometry.coordinates[1], lng: p.feature.geometry.coordinates[0] };
+    var ring = GeoTools.circleRing(C, p.km, 128);
     var area = GeoTools.polygonAreaKm2(ring);
 
     var poly = L.polygon(ring, {
       color: '#56c4cb', weight: 2, opacity: .95, dashArray: '5 6',
       fillColor: '#56c4cb', fillOpacity: .14
     });
-    poly.bindTooltip('缓冲区 · 半径 ' + formatNumber(raw, raw < 10 ? 2 : 1) + ' ' + unitInfo.label, {
+    poly.bindTooltip('缓冲区 · 半径 ' + formatNumber(p.raw, p.raw < 10 ? 2 : 1) + ' ' + p.unitInfo.label, {
       sticky: true, className: 'geo-tooltip'
     });
     var centerMarker = L.marker([C.lat, C.lng], {
       icon: geoPointIcon('◎', '#56c4cb'), zIndexOffset: 900, keyboard: false
-    }).bindTooltip('缓冲区中心 · ' + esc(feature.properties.name), {
+    }).bindTooltip('缓冲区中心 · ' + esc(p.feature.properties.name), {
       permanent: true, direction: 'right', offset: [14, 0], className: 'geo-tooltip'
     });
 
     state.geo.bufLayer.addLayer(poly);
     state.geo.bufLayer.addLayer(centerMarker);
-    state.geo.buffer.geo = buildBufferGeoJSON(feature, raw, unit, km, area, ring);
+    state.geo.buffer.geo = buildBufferGeoJSON(p.feature, p.raw, p.unit, p.km, area, ring);
+    state.geo.buffer.point = p.id;
 
-    $('#geoBufValue').textContent = formatNumber(raw, raw < 10 ? 2 : raw < 100 ? 1 : 0);
-    $('#geoBufUnitLabel').textContent = unitInfo.label;
+    $('#geoBufValue').textContent = formatNumber(p.raw, p.raw < 10 ? 2 : p.raw < 100 ? 1 : 0);
+    $('#geoBufUnitLabel').textContent = p.unitInfo.label;
     $('#geoBufArea').textContent = formatArea(area);
-    $('#geoBufDiameter').textContent = formatNumber(raw * 2, raw < 10 ? 2 : 1) + ' ' + unitInfo.label;
-    $('#geoBufPointName').textContent = feature.properties.name;
+    $('#geoBufDiameter').textContent = formatNumber(p.raw * 2, p.raw < 10 ? 2 : 1) + ' ' + p.unitInfo.label;
+    $('#geoBufPointName').textContent = p.feature.properties.name;
     $('#geoBufVertices').textContent = '128 个';
 
-    emptyEl.hidden = true;
-    resultEl.hidden = false;
-    exportBtn.disabled = false;
-    clearBtn.disabled = false;
+    $('#geoBufEmpty').hidden = true;
+    $('#geoBufEmpty').classList.remove('error');
+    $('#geoBufResult').hidden = false;
+    $('#geoExportBufBtn').disabled = false;
+    $('#geoClearBufBtn').disabled = false;
 
-    ensureGeoBase([feature]);
-    geoFitBounds(poly.getBounds());
+    ensureGeoBase([p.feature]);
     syncGeoLayers();
+
+    // 小半径自动放大到合适层级，保证缓冲区在屏幕上清晰可见（1 米—5000 公里均可）
+    var maxZoom = Math.round(Math.log(16000 / p.km) / Math.LN2);
+    maxZoom = Math.max(10, Math.min(18, maxZoom));
+    var bounds = L.latLngBounds(poly.getBounds());
+
+    if (isMobile()) {
+      // 手机端：生成后自动收起全屏面板并跳转到地图，把缓冲区定位到可见区域
+      if (state.sheetExpanded) setSheetExpanded(false);
+      closeGeoDrawer(false);
+      geoFitBounds(bounds, maxZoom);
+      toast('已生成缓冲区，地图已定位到缓冲区范围');
+    } else {
+      geoFitBounds(bounds, maxZoom);
+    }
   }
 
   function clearBuffer(resetSelects) {
@@ -4663,9 +4703,10 @@ window.SHIPWRECK_DATA = {"type":"FeatureCollection","name":"shipwrecks","metadat
     var emptyEl = $('#geoBufEmpty');
     emptyEl.hidden = false;
     emptyEl.classList.remove('error');
-    emptyEl.textContent = '选择中心点位并输入半径，即可生成球面等距圆缓冲区（半径范围 1 米—5000 公里）。';
+    emptyEl.textContent = '选择中心点位并输入半径，然后点击「生成缓冲区」生成球面等距圆缓冲区（半径范围 1 米—5000 公里）。';
     $('#geoExportBufBtn').disabled = true;
     $('#geoClearBufBtn').disabled = true;
+    updateQuickRadiusActive();
     syncGeoLayers();
   }
 
@@ -4890,17 +4931,17 @@ window.SHIPWRECK_DATA = {"type":"FeatureCollection","name":"shipwrecks","metadat
     $('#geoClearDistBtn').addEventListener('click', function () { clearDistance(true); });
     $('#geoExportDistBtn').addEventListener('click', exportDistance);
 
-    // 点缓冲区
-    $('#geoBufPoint').addEventListener('change', renderBuffer);
-    $('#geoRadius').addEventListener('input', renderBuffer);
-    $('#geoRadiusUnit').addEventListener('change', renderBuffer);
-    $('#geoBufferRun').addEventListener('click', renderBuffer);
+    // 点缓冲区：改动任何参数只更新表单，不自动生成；仅「生成缓冲区」按钮触发生成
+    $('#geoBufPoint').addEventListener('change', function () { onBufferInputChange(); });
+    $('#geoRadius').addEventListener('input', function () { onBufferInputChange(); });
+    $('#geoRadiusUnit').addEventListener('change', function () { onBufferInputChange(); });
+    $('#geoBufferRun').addEventListener('click', generateBuffer);
     $('#quickRadius').addEventListener('click', function (e) {
       var btn = e.target.closest('button[data-radius]');
       if (!btn) return;
       $('#geoRadius').value = btn.getAttribute('data-radius');
       $('#geoRadiusUnit').value = 'km';
-      renderBuffer();
+      onBufferInputChange('已填入快捷半径，点击「生成缓冲区」生成缓冲范围。');
     });
     $('#geoClearBufBtn').addEventListener('click', function () { clearBuffer(true); });
     $('#geoExportBufBtn').addEventListener('click', exportBuffer);
